@@ -21,7 +21,7 @@ class SubscriptionProductHandler implements DigitalProductHandlerInterface
             'payload' => [
                 'status' => $subscription->status,
                 'public_url' => $subscription->public_token
-                    ? rtrim((string) config('digital_products.public_subscription_base_url'), '/') . '/api/s/' . $subscription->public_token
+                    ? rtrim((string) config('digital_products.public_subscription_base_url'), '/') . route('digital-subscriptions.public', ['token' => $subscription->public_token], false)
                     : null,
                 'expires_at' => $subscription->expires_at?->toIso8601String(),
                 'starts_at' => $subscription->starts_at?->toIso8601String(),

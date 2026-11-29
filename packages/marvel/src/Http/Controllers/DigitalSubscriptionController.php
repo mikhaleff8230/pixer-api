@@ -137,7 +137,8 @@ class DigitalSubscriptionController extends CoreController
             return null;
         }
 
-        return rtrim((string) config('digital_products.public_subscription_base_url'), '/') . '/api/s/' . $token;
+        return rtrim((string) config('digital_products.public_subscription_base_url'), '/')
+            . route('digital-subscriptions.public', ['token' => $token], false);
     }
 
     private function isAllowedUpstream(string $url): bool
