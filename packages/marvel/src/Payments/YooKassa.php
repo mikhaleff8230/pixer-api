@@ -3,6 +3,7 @@
 namespace Marvel\Payments;
 
 use Exception;
+use Illuminate\Support\Facades\DB;
 use Marvel\Database\Models\Order;
 use Marvel\Enums\OrderStatus;
 use Marvel\Enums\PaymentStatus;
@@ -18,12 +19,12 @@ class YooKassa extends Base implements PaymentInterface
 
     private YooKassaService $yookassaService;
 
-    public function __construct()
+    public function __construct(?YooKassaService $service = null)
     {
         parent::__construct();
         
         $config = config('services.yookassa');
-        $this->yookassaService = new YooKassaService(
+        $this->yookassaService = $service ?? new YooKassaService(
             new YooKassaConfig(
                 shopId: $config['shop_id'],
                 secretKey: $config['secret_key'],
@@ -191,7 +192,8 @@ class YooKassa extends Base implements PaymentInterface
     {
         try {
             $response = $this->yookassaService->checkPayment($id);
-            return $response['status'] === 'succeeded';
+            return ($response['status'] ?? null) === 'succeeded'
+                && ($response['paid'] ?? false) === true;
         } catch (Exception $e) {
             throw new HttpException(400, $e->getMessage());
         }
@@ -208,7 +210,6 @@ class YooKassa extends Base implements PaymentInterface
             
             $data = json_decode($request->getContent(), true);
             
-            \Log::info('YooKassa webhook data:', $data);
             \Log::info('YooKassa webhook IP:', ['ip' => $request->ip(), 'forwarded_for' => $request->header('X-Forwarded-For')]);
             
             if (isset($data['event'])) {
@@ -216,8 +217,6 @@ class YooKassa extends Base implements PaymentInterface
             }
             
             if (isset($data['object'])) {
-                \Log::info('YooKassa webhook object:', is_array($data['object']) ? $data['object'] : ['type' => gettype($data['object'])]);
-                
                 // Извлекаем payment_id и event из webhook данных
                 $paymentId = null;
                 $event = $data['event'] ?? null;
@@ -341,21 +340,11 @@ class YooKassa extends Base implements PaymentInterface
                             ]);
                             // Продолжаем обработку, возможно это не пополнение баланса
                         }
-                    } else {
-                        // Показываем все pending для диагностики
-                        $allPending = \App\Models\BalanceDeposit::where('status', 'pending')
-                            ->whereNotNull('payment_id')
-                            ->get();
-                        \Log::warning('YooKassa: ✗ Пополнение баланса НЕ найдено для payment_id: ' . $paymentId, [
-                            'payment_id' => $paymentId,
-                            'searched_in' => $allPending->count() . ' pending записей',
-                            'all_payment_ids' => $allPending->pluck('payment_id')->toArray()
-                        ]);
                     }
                 }
                 
                 // Проверяем invoice по payment_id
-                if ($paymentId && $event === 'payment.succeeded') {
+                if ($paymentId && $event === 'payment.succeeded' && \App\Models\Invoice::where('payment_id', $paymentId)->exists()) {
                     // ВАЖНО: Проверяем статус через API YooKassa (как для пополнения баланса)
                     try {
                         $shopId = config('services.yookassa.shop_id');
@@ -438,7 +427,13 @@ class YooKassa extends Base implements PaymentInterface
                     switch ($event) {
                         case 'payment.succeeded':
                             \Log::info('Payment succeeded for order: ' . $orderId);
-                            
+                            if (!$this->verifiedPaymentMatchesOrder((string) $paymentId, (string) $orderId, 'succeeded', true)) {
+                                \Log::warning('YooKassa webhook payment verification failed', [
+                                    'payment_id' => $paymentId,
+                                    'order_tracking_number' => $orderId,
+                                ]);
+                                return;
+                            }
                             $this->updatePaymentOrderStatus(
                                 $request,
                                 OrderStatus::COMPLETED,  // Меняем на COMPLETED
@@ -447,6 +442,13 @@ class YooKassa extends Base implements PaymentInterface
                             break;
                         case 'payment.waiting_for_capture':
                             \Log::info('Payment waiting for capture for order: ' . $orderId);
+                            if (!$this->verifiedPaymentMatchesOrder((string) $paymentId, (string) $orderId, 'waiting_for_capture', true)) {
+                                \Log::warning('YooKassa waiting payment verification failed', [
+                                    'payment_id' => $paymentId,
+                                    'order_tracking_number' => $orderId,
+                                ]);
+                                return;
+                            }
                             $this->updatePaymentOrderStatus(
                                 $request,
                                 OrderStatus::PENDING,
@@ -455,6 +457,13 @@ class YooKassa extends Base implements PaymentInterface
                             break;
                         case 'payment.canceled':
                             \Log::info('Payment canceled for order: ' . $orderId);
+                            if (!$this->verifiedPaymentMatchesOrder((string) $paymentId, (string) $orderId, 'canceled', false)) {
+                                \Log::warning('YooKassa canceled payment verification failed', [
+                                    'payment_id' => $paymentId,
+                                    'order_tracking_number' => $orderId,
+                                ]);
+                                return;
+                            }
                             $this->updatePaymentOrderStatus(
                                 $request,
                                 OrderStatus::PENDING,
@@ -478,6 +487,34 @@ class YooKassa extends Base implements PaymentInterface
             ]);
             throw new HttpException(400, $e->getMessage());
         }
+    }
+
+    private function verifiedPaymentMatchesOrder(
+        string $paymentId,
+        string $trackingNumber,
+        string $expectedStatus,
+        bool $expectedPaid
+    ): bool
+    {
+        if ($paymentId === '' || $trackingNumber === '') {
+            return false;
+        }
+
+        $order = Order::query()->where('tracking_number', $trackingNumber)
+            ->where('payment_gateway', PaymentGatewayType::YOOKASSA)
+            ->whereNull('parent_id')->first();
+        if (!$order) {
+            return false;
+        }
+
+        return YooKassaService::matchesOrderPayment(
+            $this->yookassaService->checkPayment($paymentId),
+            $paymentId,
+            $trackingNumber,
+            (string) ($order->total ?? $order->amount),
+            $expectedStatus,
+            $expectedPaid
+        );
     }
     
     /**
@@ -564,7 +601,19 @@ class YooKassa extends Base implements PaymentInterface
                 }
             }
             
-            $this->webhookSuccessResponse($order, $orderStatus, $paymentStatus);
+            DB::transaction(function () use ($order, $orderStatus, $paymentStatus) {
+                $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
+                if ($locked->payment_status === PaymentStatus::SUCCESS) {
+                    if ($paymentStatus === PaymentStatus::SUCCESS) {
+                        app(\App\Services\DigitalProducts\DigitalOrderFulfillmentService::class)->fulfillPaidOrderTree($locked);
+                    }
+                    return;
+                }
+                if ($paymentStatus === PaymentStatus::SUCCESS) {
+                    $locked->paid_total = $locked->total ?? $locked->amount;
+                }
+                $this->webhookSuccessResponse($locked, $orderStatus, $paymentStatus);
+            }, 3);
             
             \Log::info('YooKassa updatePaymentOrderStatus: заказ обновлен успешно');
         } catch (Exception $e) {
@@ -623,4 +672,4 @@ class YooKassa extends Base implements PaymentInterface
         // ЮKassa не поддерживает сохранение способов оплаты
         return (object)[];
     }
-} 
+}

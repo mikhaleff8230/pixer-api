@@ -3,6 +3,8 @@
 
 namespace Marvel\Database\Repositories;
 
+use App\Services\DigitalProducts\DigitalInventoryService;
+use App\Services\DigitalProducts\DigitalOrderFulfillmentService;
 use Carbon\Carbon;
 use Exception;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -159,10 +161,13 @@ class OrderRepository extends BaseRepository
         }
 
         if (!$user) {
-            if (isset($settings->options['guestCheckout']) && !$settings->options['guestCheckout']) {
+            if ((isset($settings->options['guestCheckout']) && !$settings->options['guestCheckout'])
+                || Product::query()->whereIn('id', array_column($request['products'], 'product_id'))
+                    ->where('is_digital', true)->whereIn('digital_product_type', ['key', 'subscription'])->exists()) {
                 throw new AuthorizationException(NOT_AUTHORIZED);
             }
         }
+        app(DigitalInventoryService::class)->assertAvailable($request['products']);
         $request['amount'] = $this->calculateSubtotal($request['products']);
 
         if (isset($request->coupon_id)) {
@@ -196,6 +201,7 @@ class OrderRepository extends BaseRepository
                 $order = $this->createOrder($request);
                 $this->storeOrderWalletPoint($request['paid_total'], $order->id);
                 $this->manageWalletAmount($request['paid_total'], $user->id);
+                app(DigitalOrderFulfillmentService::class)->fulfillPaidOrderTree($order->fresh());
                 return $order;
             }
         } else {
@@ -203,6 +209,10 @@ class OrderRepository extends BaseRepository
         }
 
         $order = $this->createOrder($request);
+
+        if ($order->payment_status === PaymentStatus::SUCCESS) {
+            app(DigitalOrderFulfillmentService::class)->fulfillPaidOrderTree($order->fresh());
+        }
         
         if (($useWalletPoints || $request->isFullWalletPayment) && $user) {
             $this->storeOrderWalletPoint(round($request['paid_total'], 2) - $amount, $order->id);
@@ -410,7 +420,7 @@ class OrderRepository extends BaseRepository
      */
     public function storeOrderedFile($item, $order_quantity, $customer_id, $order_tracking_number)
     {
-        if ($item->is_digital) {
+        if ($item->is_digital && $item->digital_file) {
             $digital_file = $item->digital_file;
             for ($i = 0; $i < $order_quantity; $i++) {
                 OrderedFile::create([

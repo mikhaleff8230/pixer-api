@@ -439,6 +439,18 @@ class Product extends Model
         return $this->hasMany(ProductKey::class);
     }
 
+    public function getQuantityAttribute($value)
+    {
+        if ($this->id && $this->is_digital && in_array($this->digital_product_type, ['key', 'subscription'], true)) {
+            return $this->productKeys()
+                ->where('status', ProductKey::STATUS_AVAILABLE)
+                ->whereNull('order_id')
+                ->count();
+        }
+
+        return $value;
+    }
+
     public function productSubscriptions(): HasMany
     {
         return $this->hasMany(ProductSubscription::class);

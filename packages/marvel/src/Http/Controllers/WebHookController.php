@@ -96,61 +96,6 @@ public function handleTinkoffWebhook(Request $request)
     }
     public function yookassa(Request $request)
     {
-        \Log::info('=== YooKassa Webhook Received ===');
-        \Log::info('Method: ' . $request->method());
-        \Log::info('URL: ' . $request->fullUrl());
-        \Log::info('IP: ' . $request->ip());
-        \Log::info('Headers: ', $request->headers->all());
-        \Log::info('Raw Body: ' . $request->getContent());
-        \Log::info('Content Type: ' . $request->header('Content-Type'));
-        \Log::info('All Input: ', $request->all());
-        
-        // Пробуем распарсить JSON
-        $rawContent = $request->getContent();
-        $jsonData = json_decode($rawContent, true);
-        
-        if ($jsonData) {
-            \Log::info('Parsed JSON Data:', $jsonData);
-            
-            // Извлекаем payment_id для диагностики
-            $paymentId = null;
-            if (isset($jsonData['object'])) {
-                if (is_array($jsonData['object'])) {
-                    $paymentId = $jsonData['object']['id'] ?? null;
-                } elseif (is_object($jsonData['object'])) {
-                    $paymentId = $jsonData['object']->id ?? null;
-                }
-            }
-            
-            \Log::info('Extracted payment_id from webhook: ' . ($paymentId ?? 'NULL'));
-            
-            // Проверяем, есть ли такой payment_id в базе
-            if ($paymentId) {
-                $deposit = \App\Models\BalanceDeposit::where('payment_id', $paymentId)->first();
-                if ($deposit) {
-                    \Log::info('✓ Найдено пополнение баланса в БД:', [
-                        'deposit_id' => $deposit->id,
-                        'status' => $deposit->status,
-                        'amount' => $deposit->amount,
-                        'seller_id' => $deposit->seller_id
-                    ]);
-                } else {
-                    \Log::warning('✗ Пополнение баланса НЕ найдено в БД для payment_id: ' . $paymentId);
-                    
-                    // Показываем все pending для диагностики
-                    $allPending = \App\Models\BalanceDeposit::where('status', 'pending')
-                        ->whereNotNull('payment_id')
-                        ->get();
-                    \Log::info('Все pending пополнения:', [
-                        'count' => $allPending->count(),
-                        'payment_ids' => $allPending->pluck('payment_id')->toArray()
-                    ]);
-                }
-            }
-        } else {
-            \Log::warning('Не удалось распарсить JSON из webhook');
-        }
-        
         try {
             $yookassa = new \Marvel\Payments\YooKassa();
             $yookassa->handleWebHooks($request);

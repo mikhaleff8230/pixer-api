@@ -12,6 +12,11 @@ class ProductInventoryDecrement implements ShouldQueue
     protected function updateProductInventory($product)
     {
         try {
+            if ((bool) $product->is_digital
+                && in_array($product->digital_product_type, ['key', 'subscription'], true)) {
+                return;
+            }
+
             $updatedQuantity = $product->quantity - $product->pivot->order_quantity;
             if ($updatedQuantity > -1) {
                 if (TRANSLATION_ENABLED) {

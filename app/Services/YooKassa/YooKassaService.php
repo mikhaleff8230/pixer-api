@@ -11,6 +11,27 @@ class YooKassaService
     private Client $client;
     private const API_URL = 'https://api.yookassa.ru/v3';
 
+    public static function matchesOrderPayment(
+        array $payment,
+        string $paymentId,
+        string $trackingNumber,
+        string $amount,
+        string $status = 'succeeded',
+        bool $paid = true
+    ): bool {
+        $providerAmount = (string) ($payment['amount'] ?? '');
+
+        return $paymentId !== ''
+            && ($payment['id'] ?? null) === $paymentId
+            && ($payment['status'] ?? null) === $status
+            && ($payment['paid'] ?? null) === $paid
+            && ($payment['currency'] ?? null) === 'RUB'
+            && (string) ($payment['metadata']['orderId'] ?? $payment['metadata']['order_id'] ?? '') === $trackingNumber
+            && preg_match('/^\d+(?:\.\d{1,2})?$/D', $providerAmount) === 1
+            && preg_match('/^\d+(?:\.\d{1,2})?$/D', $amount) === 1
+            && bccomp($providerAmount, $amount, 2) === 0;
+    }
+
     public function __construct(
         private readonly YooKassaConfig $config
     ) {
@@ -115,6 +136,7 @@ class YooKassaService
     {
         try {
             $payment = $this->client->getPaymentInfo($paymentId);
+            $metadata = $payment->getMetadata();
             
             $result = [
                 'id' => $payment->getId(),
@@ -122,6 +144,7 @@ class YooKassaService
                 'paid' => $payment->getPaid(),
                 'amount' => $payment->getAmount()->getValue(),
                 'currency' => $payment->getAmount()->getCurrency(),
+                'metadata' => $metadata instanceof \YooKassa\Model\Metadata ? $metadata->toArray() : (array) $metadata,
             ];
             
             // Проверяем наличие receipt (метод может отсутствовать в некоторых версиях SDK)
@@ -187,4 +210,4 @@ class YooKassaService
             throw new RuntimeException('Ошибка при возврате платежа: ' . $e->getMessage());
         }
     }
-} 
+}

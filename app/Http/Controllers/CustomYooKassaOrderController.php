@@ -2,7 +2,9 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\DigitalProducts\DigitalInventoryService;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 use App\Services\YooKassa\YooKassaService;
 use App\Services\YooKassa\YooKassaConfig;
 use Marvel\Database\Models\Product;
@@ -15,7 +17,10 @@ class CustomYooKassaOrderController extends Controller
     public function create(Request $request)
     {
         try {
-            \Log::info('CustomYooKassaOrderController: входящие данные', $request->all());
+            \Log::info('CustomYooKassaOrderController: запрос на создание платежа', [
+                'authenticated_user_id' => $request->user()?->id,
+                'has_order_id' => $request->filled('order_id') || $request->filled('orderId'),
+            ]);
             
             $data = $request->all();
             $shipping = $data['shipping_address'] ?? [];
@@ -30,7 +35,46 @@ class CustomYooKassaOrderController extends Controller
             $amount = $data['amount'] ?? 0;
             $language = $data['language'] ?? 'ru'; // Получаем язык из запроса или дефолт 'ru'
 
-            // Чтобы выдача цифровых товаров могла сопоставить гостевой заказ с аккаунтом по email
+            $products = $data['products'] ?? [];
+            app(DigitalInventoryService::class)->assertAvailable($products);
+
+            $catalog = Product::query()->whereIn('id', array_column($products, 'product_id'))->get()->keyBy('id');
+            $buyer = $request->user('sanctum');
+            if ($catalog->contains(fn (Product $product) => (bool) $product->is_digital)) {
+                if (!$buyer) {
+                    return response()->json(['message' => 'Войдите в аккаунт для покупки цифрового товара.'], 401);
+                }
+
+                if ($catalog->count() !== count($products)) {
+                    throw ValidationException::withMessages(['products' => 'Один из товаров недоступен или повторяется в корзине.']);
+                }
+
+                $amount = '0.00';
+                foreach ($products as $index => $item) {
+                    $product = $catalog->get($item['product_id'] ?? null);
+                    $quantity = filter_var($item['order_quantity'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+                    if (!$product || !$quantity) {
+                        throw ValidationException::withMessages(['products' => 'Проверьте товары и количество в корзине.']);
+                    }
+                    $priceSource = !empty($item['variation_option_id'])
+                        ? $product->variation_options()->find($item['variation_option_id'])
+                        : $product;
+                    if (!$priceSource) {
+                        throw ValidationException::withMessages(['products' => 'Вариант товара недоступен.']);
+                    }
+                    $unitPrice = number_format((float) ($priceSource->sale_price ?: $priceSource->price), 2, '.', '');
+                    $subtotal = bcmul($unitPrice, (string) $quantity, 2);
+                    $data['products'][$index]['order_quantity'] = $quantity;
+                    $data['products'][$index]['unit_price'] = $unitPrice;
+                    $data['products'][$index]['subtotal'] = $subtotal;
+                    $amount = bcadd($amount, $subtotal, 2);
+                }
+                if ($catalog->every(fn (Product $product) => (bool) $product->is_digital)) {
+                    $shipping['delivery_type'] = 'digital';
+                    unset($shipping['pvz_info'], $shipping['address']);
+                }
+            }
+
             if ($email !== '' && empty($shipping['email'])) {
                 $shipping['email'] = $email;
             }
@@ -41,9 +85,7 @@ class CustomYooKassaOrderController extends Controller
                 $shipping['name'] = $name;
             }
 
-            // Логируем входящие данные для отладки
-            \Log::info('CustomYooKassaOrderController: детали входящих данных', [
-                'shipping_address' => $shipping,
+            \Log::info('CustomYooKassaOrderController: параметры доставки', [
                 'has_pvz_info' => isset($shipping['pvz_info']),
                 'delivery_type' => $shipping['delivery_type'] ?? 'not_set'
             ]);
@@ -51,10 +93,13 @@ class CustomYooKassaOrderController extends Controller
             // Создаем заказ (оставляем новые поля для админки)
             $order = new \Marvel\Database\Models\Order();
             $order->tracking_number = OrderRepository::generateTrackingNumberStatic();
-            $order->customer_id = auth()->id();
+            $order->customer_id = $buyer?->id ?? auth()->id();
+            $order->customer_contact = (string) $phone;
+            $order->customer_name = $name ?: $buyer?->name;
             $order->amount = $amount;
+            $order->total = $amount;
             $order->language = $language; // Используем язык из запроса
-            $order->payment_gateway = $data['payment_gateway'] ?? 'yookassa';
+            $order->payment_gateway = \Marvel\Enums\PaymentGatewayType::YOOKASSA;
             $order->order_status = OrderStatus::PENDING; // 'order-pending'
             $order->payment_status = PaymentStatus::PENDING; // 'payment-pending'
             
@@ -92,12 +137,10 @@ class CustomYooKassaOrderController extends Controller
                 'payment_status_raw' => $order->getRawOriginal('payment_status'),
             ]);
 
-            // Логируем данные ПВЗ для отладки
             \Log::info('CustomYooKassaOrderController: данные ПВЗ сохранены', [
                 'order_id' => $order->id,
-                'shipping_address' => $order->shipping_address,
                 'delivery_type' => $shipping['delivery_type'] ?? 'not_set',
-                'pvz_info' => $shipping['pvz_info'] ?? 'not_set'
+                'has_pvz_info' => isset($shipping['pvz_info'])
             ]);
 
             // Привязываем товары ПЕРЕД созданием дочерних заказов
@@ -212,6 +255,7 @@ class CustomYooKassaOrderController extends Controller
                 foreach ($data['products'] as $item) {
                     // Получаем название товара
                     $productName = 'Товар';
+                    $product = null;
                     if (isset($item['product_id'])) {
                         $product = Product::find($item['product_id']);
                         if ($product) {
@@ -226,9 +270,9 @@ class CustomYooKassaOrderController extends Controller
                             'value' => number_format($item['unit_price'] ?? 0, 2, '.', ''),
                             'currency' => 'RUB'
                         ],
-                        'vat_code' => 1, // НДС 20%
+                        'vat_code' => 1,
                         'payment_mode' => 'full_payment',
-                        'payment_subject' => 'commodity'
+                        'payment_subject' => $product?->is_digital ? 'service' : 'commodity'
                     ];
                 }
             }
@@ -265,7 +309,7 @@ class CustomYooKassaOrderController extends Controller
             }
             
             $config = new YooKassaConfig($shopId, $secretKey, $isTest);
-            $service = new YooKassaService($config);
+            $service = app()->makeWith(YooKassaService::class, ['config' => $config]);
 
             // Создаем платеж для виджета
             // returnUrl - это URL на фронтенде, куда вернется пользователь после оплаты
@@ -284,21 +328,24 @@ class CustomYooKassaOrderController extends Controller
                 $returnUrl,
                 $receipt
             );
+            \Marvel\Database\Models\PaymentIntent::query()->create([
+                'order_id' => $order->id,
+                'tracking_number' => $order->tracking_number,
+                'payment_gateway' => $order->payment_gateway,
+                'payment_intent_info' => ['payment_id' => $payment['id']],
+            ]);
 
             return response()->json([
                 'confirmation_token' => $payment['confirmation_token'] ?? null,
                 'payment_id' => $payment['id'] ?? null,
                 'order_id' => $order->tracking_number,
                 'success' => true,
-                'debug' => [
-                    'name' => $name,
-                    'email' => $email,
-                    'phone' => $phone,
-                    'address' => $address,
-                    'comment' => $comment,
-                    'amount' => $amount,
-                ]
             ]);
+        } catch (ValidationException $e) {
+            return response()->json([
+                'message' => $e->getMessage(),
+                'errors' => $e->errors(),
+            ], 422);
         } catch (\Throwable $e) {
             \Log::error('CustomYooKassaOrderController: ошибка', ['error' => $e->getMessage()]);
             return response()->json([

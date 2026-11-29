@@ -2,6 +2,7 @@
 
 namespace Marvel\Traits;
 
+use App\Services\DigitalProducts\DigitalOrderFulfillmentService;
 use Exception;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
@@ -408,6 +409,10 @@ trait PaymentTrait
                     'shop_id' => $child_order->shop_id
                 ]);
             }
+        }
+
+        if ($payment_status === PaymentStatus::SUCCESS) {
+            app(DigitalOrderFulfillmentService::class)->fulfillPaidOrderTree($order->fresh());
         }
     }
 

@@ -2,6 +2,8 @@
 
 namespace Marvel\Http\Controllers;
 
+use App\Services\DigitalProducts\DigitalInventoryService;
+use App\Services\DigitalProducts\DigitalOrderFulfillmentService;
 use Exception;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
@@ -84,11 +86,16 @@ class OrderController extends CoreController
 
         $product = Product::with('digital_file')->findOrFail($validated['productId']);
 
-        if (!(bool) $product->is_digital || !$product->digital_file) {
+        if (!(bool) $product->is_digital
+            || ($product->digital_product_type === 'file' && !$product->digital_file)) {
             return response()->json([
-                'message' => 'Доступно только для цифровых товаров с привязанным файлом.',
+                'message' => 'Товар не готов к цифровой выдаче.',
             ], 422);
         }
+
+        app(DigitalInventoryService::class)->assertAvailable([
+            ['product_id' => $product->id, 'order_quantity' => 1],
+        ]);
 
         $amount = (float) ($product->sale_price ?? 0) > 0
             ? (float) $product->sale_price
@@ -135,42 +142,6 @@ class OrderController extends CoreController
     }
 
     /**
-     * Digital payment success endpoint.
-     * POST /payments/success
-     */
-    public function markDigitalPaymentSuccess(Request $request)
-    {
-        $user = $request->user();
-        if (!$user) {
-            throw new AuthorizationException(NOT_AUTHORIZED);
-        }
-
-        $validated = $request->validate([
-            'orderId' => ['required', 'integer', 'exists:orders,id'],
-        ]);
-
-        $order = Order::with(['products.digital_file'])
-            ->where('id', $validated['orderId'])
-            ->where('customer_id', $user->id)
-            ->firstOrFail();
-
-        DB::transaction(function () use ($order, $user) {
-            $order->update([
-                // Digital-flow mapping: PAID
-                'order_status' => OrderStatus::COMPLETED,
-                'payment_status' => PaymentStatus::SUCCESS,
-                'paid_total' => $order->total ?? $order->amount ?? 0,
-            ]);
-            $this->syncOrderPurchasesAndFiles($order, $user->id);
-        });
-
-        return response()->json([
-            'orderId' => $order->id,
-            'status' => 'PAID',
-        ]);
-    }
-
-    /**
      * Fallback-confirm for YooKassa payments when webhook is delayed/missed.
      * POST /payments/yookassa/confirm
      */
@@ -189,6 +160,8 @@ class OrderController extends CoreController
         $order = Order::with(['products.digital_file', 'products.variation_options'])
             ->where('tracking_number', $validated['tracking_number'])
             ->where('customer_id', $user->id)
+            ->where('payment_gateway', PaymentGatewayType::YOOKASSA)
+            ->whereNull('parent_id')
             ->firstOrFail();
 
         // Idempotent early exit
@@ -241,15 +214,23 @@ class OrderController extends CoreController
             ], 409);
         }
 
-        DB::transaction(function () use ($order, $user) {
-            $order->update([
-                'order_status' => OrderStatus::COMPLETED,
-                'payment_status' => PaymentStatus::SUCCESS,
-                'paid_total' => $order->total ?? $order->amount ?? 0,
+        if (!YooKassaService::matchesOrderPayment(
+            $paymentInfo, $paymentId, (string) $order->tracking_number, (string) ($order->total ?? $order->amount)
+        )) {
+            Log::warning('YooKassa fallback verification mismatch', [
+                'order_id' => $order->id,
+                'payment_id' => $paymentId,
             ]);
+            return response()->json(['message' => 'Платёж не соответствует заказу.'], 409);
+        }
 
-            $this->syncOrderPurchasesAndFiles($order->fresh(['products.digital_file', 'products.variation_options']), $user->id);
-        });
+        DB::transaction(function () use ($order) {
+            $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
+            if ($locked->payment_status !== PaymentStatus::SUCCESS) {
+                $locked->paid_total = $locked->total ?? $locked->amount;
+                $this->webhookSuccessResponse($locked, OrderStatus::COMPLETED, PaymentStatus::SUCCESS);
+            }
+        }, 3);
 
         return response()->json([
             'tracking_number' => $order->tracking_number,

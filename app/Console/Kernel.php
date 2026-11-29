@@ -30,6 +30,7 @@ class Kernel extends ConsoleKernel
         Commands\GenerateSitemap::class,
         Commands\CancelExpiredSecondLifeReservations::class,
         Commands\SyncYandexDirectStats::class,
+        Commands\ExpireDigitalSubscriptions::class,
     ];
 
     /**
@@ -68,6 +69,7 @@ class Kernel extends ConsoleKernel
         // Генерация sitemap ежедневно в 3:00
         $schedule->command('sitemap:generate')->dailyAt('03:00');
         $schedule->command('orders:cancel-expired-reservations')->everyMinute()->withoutOverlapping();
+        $schedule->command('digital-subscriptions:expire')->everyFiveMinutes()->withoutOverlapping();
         $settings = \App\Models\YandexDirectSetting::query()->first();
         if ($settings?->enabled) {
             $schedule->command('yandex-direct:sync-stats')->everyFiveMinutes()->withoutOverlapping(20)->onOneServer();

@@ -443,8 +443,8 @@ class ProductRepository extends BaseRepository
         $type = $request->input('digital_product_type', $product->digital_product_type ?? 'file');
 
         if ($type !== 'key') {
-            ProductKey::where('product_id', $product->id)->whereNull('used_by')->delete();
-
+            // Пулы подписок и импортированные ключи управляются отдельным складом.
+            // Переключение подтипа в редакторе не должно уничтожать их.
             return;
         }
 
@@ -459,7 +459,10 @@ class ProductRepository extends BaseRepository
         }
         $keys = array_values(array_unique($keys));
 
-        ProductKey::where('product_id', $product->id)->whereNull('used_by')->delete();
+        ProductKey::where('product_id', $product->id)
+            ->whereNull('used_by')
+            ->whereNull('subscription_url_hash')
+            ->delete();
 
         foreach ($keys as $k) {
             ProductKey::create([

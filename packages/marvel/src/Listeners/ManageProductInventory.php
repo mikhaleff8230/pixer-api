@@ -13,6 +13,13 @@ class ManageProductInventory implements ShouldQueue
     protected function updateProductInventory($product)
     {
         try {
+            // Pooled digital stock is derived exclusively from available
+            // product_keys. Do not maintain a second, drifting counter.
+            if ((bool) $product->is_digital
+                && in_array($product->digital_product_type, ['key', 'subscription'], true)) {
+                return;
+            }
+
             $updatedQuantity = $product->quantity - $product->pivot->order_quantity;
             if ($updatedQuantity > -1) {
                 if (TRANSLATION_ENABLED) {

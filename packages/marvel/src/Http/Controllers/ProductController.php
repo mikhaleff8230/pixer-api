@@ -1292,6 +1292,7 @@ class ProductController extends CoreController
                         $courseModel = Course::query()
                             ->where('required_product_id', $product->id)
                             ->with(['lessons' => function ($q) {
+                        ->whereNull('subscription_url_hash')
                                 $q->orderBy('position')->orderBy('id');
                             }])
                             ->first();

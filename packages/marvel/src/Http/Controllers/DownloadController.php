@@ -295,46 +295,35 @@ class DownloadController extends CoreController
      * Unified access endpoint for digital products.
      * GET /products/{id}/access
      *
-     * Доступ: Purchase → Order (по tracking_number; временно без проверки оплаты, кроме отмены) → ordered_files.
-     * ?debug=1 — JSON с полем _debug (purchase / order / ordered_files, сверка tracking).
+     * Доступ: только аутентифицированный владелец подтверждённой покупки/оплаченного заказа.
+     * ?debug=1 доступен только в local/testing.
      */
     public function accessPurchasedProduct(Request $request, int $id)
     {
         $trackingNumber = trim((string) $request->query('tracking_number', '')) ?: null;
-        $emailHint = trim((string) $request->get('access_email', '')) ?: trim((string) $request->get('email', '')) ?: null;
-
-        // Sanctum: явно guard api-token; без middleware auth:sanctum токен всё равно разбирается.
-        $sanctumUser = $request->user('sanctum');
-        $user = $sanctumUser;
-
-        // Фолбэк: нет сессии/токена, но есть номер заказа и email покупателя (как в заказе)
-        if (!$user && $trackingNumber !== null && $emailHint !== null && $emailHint !== '') {
-            $user = User::query()
-                ->whereRaw('LOWER(email) = ?', [mb_strtolower($emailHint)])
-                ->first();
-        }
+        $user = $request->user();
 
         if (!$user) {
             Log::warning('digital_access.no_authenticated_user', [
                 'product_id' => $id,
                 'has_tracking' => $trackingNumber !== null,
-                'has_email_hint' => $emailHint !== null && $emailHint !== '',
             ]);
             throw new AuthorizationException(NOT_AUTHORIZED);
         }
 
-        $debug = $request->boolean('debug');
+        $debug = app()->environment(['local', 'testing']) && $request->boolean('debug');
 
         Log::info('digital_access.request', [
             'user_id' => $user->id,
             'product_id' => $id,
             'tracking_number' => $trackingNumber,
-            'resolved_via_email_hint' => $sanctumUser === null && $user !== null,
             'debug' => $debug,
         ]);
 
         $product = Product::with('digital_file')->findOrFail($id);
-        $debugSnapshot = $this->buildDigitalAccessDebug($user->id, $id, $trackingNumber, $product);
+        $debugSnapshot = $debug
+            ? $this->buildDigitalAccessDebug($user->id, $id, $trackingNumber, $product)
+            : [];
 
         $grant = $this->digitalAccessGrant->grant($user->id, $id, $trackingNumber);
 

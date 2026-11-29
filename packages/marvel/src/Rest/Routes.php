@@ -67,6 +67,8 @@ use Marvel\Http\Controllers\SearchController;
 use Marvel\Http\Controllers\TestVariableProductController;
 use Marvel\Http\Controllers\ProductGroupController;
 use Marvel\Http\Controllers\ProductSkuController;
+use Marvel\Http\Controllers\DigitalProductKeyController;
+use Marvel\Http\Controllers\DigitalSubscriptionController;
 
 
 /**
@@ -88,6 +90,10 @@ Route::get('/email/verify/{id}/{hash}', [UserController::class, 'verifyEmail'])-
 Route::post('/register', [UserController::class, 'register']);
 Route::post('/token', [UserController::class, 'token']);
 Route::post('/logout', [UserController::class, 'logout']);
+Route::get('s/{token}', [DigitalSubscriptionController::class, 'showPublic'])
+    ->middleware('throttle:60,1')
+    ->where('token', '[A-Za-z0-9]{64}')
+    ->name('digital-subscriptions.public');
 
 // Тестовый роут для диагностики авторизации (БЕЗ middleware для проверки)
 Route::get('/test-auth-debug', function (Request $request) {
@@ -177,11 +183,11 @@ Route::post('import-variation-options', [ProductController::class, 'importVariat
 Route::get('products/{id}/download', [DownloadController::class, 'downloadPurchasedProduct'])
     ->middleware('auth:sanctum')
     ->where('id', '[0-9]+');
-// Доступ без обязательного Bearer: при отсутствии сессии/токена можно передать email + tracking_number
-// (совпадение с email в заказе проверяется в DownloadController / DigitalAccessGrantService).
 Route::get('products/{id}/access', [DownloadController::class, 'accessPurchasedProduct'])
+    ->middleware('auth:sanctum')
     ->where('id', '[0-9]+');
 Route::post('products/{id}/access', [DownloadController::class, 'accessPurchasedProduct'])
+    ->middleware('auth:sanctum')
     ->where('id', '[0-9]+');
 Route::post('products/{id}/view', [ProductController::class, 'recordView'])
     ->middleware('throttle:120,1')
@@ -504,7 +510,6 @@ Route::get('comments', [CommentController::class, 'index']); // Публичны
 
 Route::post('orders/checkout/verify', [CheckoutController::class, 'verify']);
 Route::post('orders/create', [OrderController::class, 'createDigitalOrder'])->middleware('auth:sanctum');
-Route::post('payments/success', [OrderController::class, 'markDigitalPaymentSuccess'])->middleware('auth:sanctum');
 Route::post('payments/yookassa/confirm', [OrderController::class, 'confirmYooKassaPayment'])->middleware('auth:sanctum');
 Route::apiResource('orders', OrderController::class, [
     'only' => ['show', 'store'],
@@ -530,6 +535,9 @@ Route::group(['middleware' => ['can:' . Permission::CUSTOMER, 'auth:sanctum', 'e
 
     Route::post('/update-email', [UserController::class, 'updateUserEmail']);
     Route::get('me', [UserController::class, 'me']);
+    Route::get('my-subscriptions', [DigitalSubscriptionController::class, 'index']);
+    Route::post('my-subscriptions/trial/{product}', [DigitalSubscriptionController::class, 'claimTrial'])
+        ->whereNumber('product')->middleware('throttle:5,1');
 
     Route::apiResource('orders', OrderController::class, [
         'only' => ['index'],
@@ -762,6 +770,27 @@ Route::group(
 Route::group(['middleware' => ['permission:' . Permission::SUPER_ADMIN . '|' . Permission::STORE_OWNER, 'auth:api', 'email.verified']], function () {
     Route::prefix('xml-import')->group(function () {
         Route::get('/fields', [XmlImportController::class, 'getAvailableFields']);
+    Route::prefix('digital-product-keys')->group(function () {
+        Route::post('/preview', [DigitalProductKeyController::class, 'preview']);
+        Route::post('/import', [DigitalProductKeyController::class, 'import']);
+        Route::get('/products/{product}/stats', [DigitalProductKeyController::class, 'stats'])
+            ->where('product', '[0-9]+');
+        Route::get('/products/{product}/inventory', [DigitalProductKeyController::class, 'inventory'])
+            ->where('product', '[0-9]+');
+        Route::post('/subscriptions/{subscription}/reissue/prepare', [DigitalProductKeyController::class, 'prepareReissue'])
+            ->where('subscription', '[0-9]+');
+        Route::post('/subscriptions/{subscription}/rotate-token', [DigitalProductKeyController::class, 'rotatePublicToken'])
+            ->where('subscription', '[0-9]+');
+        Route::post('/subscriptions/{subscription}/confirm-provider-dates', [DigitalProductKeyController::class, 'confirmProviderDates'])
+            ->whereNumber('subscription');
+        Route::post('/inventory/{key}/confirm-trial-limits', [DigitalProductKeyController::class, 'confirmTrialKeyLimits'])
+            ->whereNumber('key');
+        Route::post('/reissues/{reissue}/confirm', [DigitalProductKeyController::class, 'confirmReissue'])
+            ->where('reissue', '[0-9]+');
+        Route::post('/reissues/{reissue}/cancel', [DigitalProductKeyController::class, 'cancelReissue'])
+            ->where('reissue', '[0-9]+');
+    });
+
         Route::get('/stats', [XmlImportController::class, 'getStats']);
         Route::post('/preview', [XmlImportController::class, 'preview']);
         Route::post('/import', [XmlImportController::class, 'import']);
