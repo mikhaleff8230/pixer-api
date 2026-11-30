@@ -4,6 +4,7 @@ namespace Marvel\Http\Controllers;
 
 use App\Services\DigitalProducts\DigitalKeyImportService;
 use App\Services\DigitalProducts\DigitalKeyReissueService;
+use App\Services\DigitalProducts\SubscriptionUpstream;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -35,9 +36,20 @@ class DigitalProductKeyController extends CoreController
             $validated['provider'],
             $validated['server_id'] ?? null,
             $validated['panel_id'] ?? null,
+            $validated,
         );
 
-        return response()->json($this->responsePayload($product, $result, false));
+        $response = $this->responsePayload($product, $result, false);
+        if (($validated['check_first'] ?? false) && $result['errors'] === [] && isset($result['rows'][0])) {
+            try {
+                $upstream = app(SubscriptionUpstream::class)->get($result['rows'][0]['url']);
+                $response['first_url_reachable'] = $upstream?->successful() && trim($upstream->body()) !== '';
+            } catch (\Throwable) {
+                $response['first_url_reachable'] = false;
+            }
+        }
+
+        return response()->json($response);
     }
 
     public function import(Request $request): JsonResponse
@@ -49,6 +61,7 @@ class DigitalProductKeyController extends CoreController
             $validated['provider'],
             $validated['server_id'] ?? null,
             $validated['panel_id'] ?? null,
+            $validated,
         );
 
         $status = $result['committed'] ? 201 : 422;
@@ -298,6 +311,10 @@ class DigitalProductKeyController extends CoreController
             'server_id' => ['nullable', 'string', 'max:191'],
             'panel_id' => ['nullable', 'string', 'max:191'],
             'payload' => ['required', 'string', 'max:1048576'],
+            'mode' => ['nullable', Rule::in(['json', 'links', 'pairs'])],
+            'group' => ['nullable', 'string', 'max:191'],
+            'url_template' => ['nullable', 'string', 'max:2048'],
+            'check_first' => ['nullable', 'boolean'],
         ]);
 
         $product = Product::query()->with('shop')->findOrFail($validated['product_id']);
@@ -318,14 +335,20 @@ class DigitalProductKeyController extends CoreController
     {
         $payload = [
             'product_id' => $product->id,
+            'product_name' => $product->name,
+            'found' => $result['found'],
+            'groups' => $result['groups'],
+            'group' => $result['group'],
             'valid' => count($result['rows']),
             'duplicates_in_batch' => $result['duplicates_in_batch'],
             'duplicates_in_database' => $result['duplicates_in_database'],
+            'duplicate_rows' => $result['duplicate_rows'],
             'errors' => $result['errors'],
             'preview' => array_map(fn (array $row) => [
                 'line' => $row['line'],
                 'url_host' => $row['url_host'],
-                'client_uid' => $row['client_uid'],
+                'client_uid' => $row['client_uid'] === null ? null : '…' . substr($row['client_uid'], -6),
+                'metadata' => $row['metadata'],
             ], $result['rows']),
             'available_total' => $product->productKeys()->where('status', ProductKey::STATUS_AVAILABLE)->count(),
         ];

@@ -6,6 +6,7 @@ use App\Services\DigitalAccessGrantService;
 use App\Services\DigitalProducts\DigitalInventoryService;
 use App\Services\DigitalProducts\DigitalKeyReissueService;
 use App\Services\DigitalProducts\DigitalOrderFulfillmentService;
+use App\Services\DigitalProducts\SubscriptionUpstream;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -26,6 +27,29 @@ use Tests\TestCase;
 class DigitalOrderFulfillmentTest extends TestCase
 {
     use DatabaseTransactions;
+
+    public function test_public_product_card_uses_pool_only_for_pooled_types_and_hides_secrets(): void
+    {
+        [, $productId] = $this->seedOrder(quantity: 1);
+        $slug = DB::table('products')->where('id', $productId)->value('slug');
+        DB::table('products')->where('id', $productId)->update([
+            'language' => 'ru',
+            'subscription_data' => '{"url":"https://example.test/synthetic-secret"}',
+        ]);
+        $url = '/api/element/' . $slug . '?language=ru';
+
+        $this->getJson($url)->assertOk()->assertJsonPath('data.quantity', 0)
+            ->assertJsonStructure(['data' => ['images', 'gallery'], 'meta' => ['product_price']])
+            ->assertJsonMissingPath('data.subscription_data')->assertDontSee('synthetic-secret');
+        $this->seedKeys($productId, 1);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.quantity', 1);
+
+        DB::table('products')->where('id', $productId)->update(['digital_product_type' => 'file']);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.quantity', 50);
+        DB::table('products')->where('id', $productId)->update(['is_digital' => false]);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.quantity', 50)
+            ->assertJsonMissingPath('data.subscription_data');
+    }
 
     public function test_paid_order_assigns_each_unit_once_and_repeated_webhook_is_idempotent(): void
     {
@@ -87,6 +111,8 @@ class DigitalOrderFulfillmentTest extends TestCase
         $subscription = ProductSubscription::where('order_id', $orderId)->firstOrFail();
         $source = $subscription->productKey->subscription_url;
         config()->set('digital_products.allowed_subscription_hosts', ['example.test']);
+        $this->partialMock(SubscriptionUpstream::class)->shouldReceive('resolveIpv4')->once()
+            ->with('example.test')->andReturn(['93.184.215.14']);
         Http::fake(fn () => throw new \Illuminate\Http\Client\ConnectionException($source));
 
         $this->getJson(route('digital-subscriptions.public', ['token' => $subscription->public_token]))
@@ -157,6 +183,8 @@ class DigitalOrderFulfillmentTest extends TestCase
         $this->assertNull($subscription->expires_at);
 
         config()->set('digital_products.allowed_subscription_hosts', ['example.test']);
+        $this->partialMock(SubscriptionUpstream::class)->shouldReceive('resolveIpv4')
+            ->with('example.test')->andReturn(['1.1.1.1']);
         Http::fake([
             'https://example.test/*' => Http::response('vless://test-configuration', 200, [
                 'Content-Type' => 'text/plain',

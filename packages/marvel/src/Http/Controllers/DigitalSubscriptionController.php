@@ -3,9 +3,9 @@
 namespace Marvel\Http\Controllers;
 
 use App\Services\DigitalProducts\DigitalFreeTrialService;
+use App\Services\DigitalProducts\SubscriptionUpstream;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Marvel\Database\Models\ProductKey;
 use Marvel\Database\Models\Product;
@@ -42,7 +42,6 @@ class DigitalSubscriptionController extends CoreController
                 'starts_at' => $subscription->starts_at?->toIso8601String(),
                 'activated_at' => $subscription->activated_at?->toIso8601String(),
                 'expires_at' => $subscription->expires_at?->toIso8601String(),
-                'client_uid' => $subscription->productKey?->client_uid,
                 'public_url' => $this->publicUrl($subscription),
                 'order' => $subscription->order ? [
                     'id' => $subscription->order->id,
@@ -88,20 +87,16 @@ class DigitalSubscriptionController extends CoreController
         }
 
         $upstreamUrl = $subscription->productKey?->subscription_url;
-        abort_unless(is_string($upstreamUrl) && $this->isAllowedUpstream($upstreamUrl), 503, 'Источник подписки недоступен.');
+        abort_unless(is_string($upstreamUrl), 503, 'Источник подписки недоступен.');
 
         try {
-            $upstream = Http::connectTimeout(5)
-                ->timeout(max(1, (int) config('digital_products.upstream_timeout_seconds', 10)))
-                ->withOptions(['allow_redirects' => false])
-                ->withHeaders(['User-Agent' => 'SANCAN-Subscription-Proxy/1.0'])
-                ->get($upstreamUrl);
+            $upstream = app(SubscriptionUpstream::class)->get($upstreamUrl);
         } catch (ConnectionException $exception) {
             Log::warning('Digital subscription upstream connection failed', ['subscription_id' => $subscription->id]);
             abort(503, 'Источник подписки временно недоступен.');
         }
 
-        abort_unless($upstream->successful(), 503, 'Источник подписки вернул ошибку.');
+        abort_unless($upstream?->successful(), 503, 'Источник подписки недоступен.');
         $body = $upstream->body();
         abort_if(strlen($body) > (int) config('digital_products.max_response_bytes', 2097152), 502, 'Ответ источника слишком большой.');
 
@@ -141,15 +136,4 @@ class DigitalSubscriptionController extends CoreController
             . route('digital-subscriptions.public', ['token' => $token], false);
     }
 
-    private function isAllowedUpstream(string $url): bool
-    {
-        $parts = parse_url($url);
-        if (($parts['scheme'] ?? null) !== 'https' || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])) {
-            return false;
-        }
-
-        $host = strtolower(rtrim($parts['host'], '.'));
-        $allowedHosts = array_map('strtolower', config('digital_products.allowed_subscription_hosts', []));
-        return ($parts['port'] ?? 443) === 443 && in_array($host, $allowedHosts, true);
-    }
 }

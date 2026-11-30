@@ -35,10 +35,14 @@ class DigitalKeyReissueService
             }
 
             $oldKey = ProductKey::query()->lockForUpdate()->findOrFail($lockedSubscription->product_key_id);
+            if ($oldKey->sync_status === 'url_only') {
+                throw ValidationException::withMessages(['key' => 'Для перевыпуска требуется UID исходного клиента.']);
+            }
             $newKey = ProductKey::query()
                 ->where('product_id', $lockedSubscription->product_id)
                 ->where('status', ProductKey::STATUS_AVAILABLE)
                 ->whereNull('order_id')
+                ->where('sync_status', '!=', 'url_only')
                 ->orderBy('id')
                 ->lockForUpdate()
                 ->first();

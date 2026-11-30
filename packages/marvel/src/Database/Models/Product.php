@@ -34,6 +34,7 @@ class Product extends Model
     protected $metaTable = 'products_meta'; //optional.
     public $hideMeta = true;
 
+    protected $hidden = ['account_data', 'subscription_data', 'key_data'];
 
     protected $casts = [
         'image' => 'array',

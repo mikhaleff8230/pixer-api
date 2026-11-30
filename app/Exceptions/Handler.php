@@ -2,6 +2,7 @@
 
 namespace App\Exceptions;
 
+use Illuminate\Auth\AuthenticationException;
 use Illuminate\Foundation\Exceptions\Handler as ExceptionHandler;
 use Throwable;
 
@@ -25,6 +26,7 @@ class Handler extends ExceptionHandler
         'password',
         'password_confirmation',
         'payload',
+        'url_template',
     ];
 
     /**
@@ -37,5 +39,16 @@ class Handler extends ExceptionHandler
         $this->reportable(function (Throwable $e) {
             //
         });
+    }
+
+    protected function unauthenticated($request, AuthenticationException $exception)
+    {
+        if (in_array('api', $request->route()?->gatherMiddleware() ?? [], true)
+            || $request->is('api/*', 'my-subscriptions', 'my-subscriptions/*', 'digital-product-keys/*')
+            || !$exception->redirectTo()) {
+            return response()->json(['message' => 'Unauthenticated.'], 401);
+        }
+
+        return parent::unauthenticated($request, $exception);
     }
 }

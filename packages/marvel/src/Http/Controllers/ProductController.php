@@ -1274,9 +1274,13 @@ class ProductController extends CoreController
             }
 
             if ($request->has('with') && $user && $this->repository->hasPermission($user, $product->shop_id)) {
+                $productArray['account_data'] = $product->account_data;
+                $productArray['subscription_data'] = $product->subscription_data;
+                $productArray['key_data'] = $product->key_data;
                 try {
                     $productArray['digital_license_keys'] = ProductKey::query()
                         ->where('product_id', $product->id)
+                        ->whereNull('subscription_url_hash')
                         ->orderBy('id')
                         ->pluck('key')
                         ->implode("\n");
@@ -1292,7 +1296,6 @@ class ProductController extends CoreController
                         $courseModel = Course::query()
                             ->where('required_product_id', $product->id)
                             ->with(['lessons' => function ($q) {
-                        ->whereNull('subscription_url_hash')
                                 $q->orderBy('position')->orderBy('id');
                             }])
                             ->first();

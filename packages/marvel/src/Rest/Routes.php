@@ -531,7 +531,7 @@ Route::get('/payment-intent', [PaymentIntentController::class, 'getPaymentIntent
 
 Route::post('free-downloads/digital-file', [DownloadController::class, 'generateFreeDigitalDownloadableUrl']);
 
-Route::group(['middleware' => ['can:' . Permission::CUSTOMER, 'auth:sanctum', 'email.verified']], function () {
+Route::group(['middleware' => ['auth:sanctum', 'can:' . Permission::CUSTOMER, 'email.verified']], function () {
 
     Route::post('/update-email', [UserController::class, 'updateUserEmail']);
     Route::get('me', [UserController::class, 'me']);
@@ -767,12 +767,10 @@ Route::group(
 
 // XML/CSV import is available to super admins and store owners. Ownership of
 // the selected shop is additionally verified by XmlImportController.
-Route::group(['middleware' => ['permission:' . Permission::SUPER_ADMIN . '|' . Permission::STORE_OWNER, 'auth:api', 'email.verified']], function () {
-    Route::prefix('xml-import')->group(function () {
-        Route::get('/fields', [XmlImportController::class, 'getAvailableFields']);
+Route::group(['middleware' => ['auth:api', 'permission:' . Permission::SUPER_ADMIN . '|' . Permission::STORE_OWNER, 'email.verified']], function () {
     Route::prefix('digital-product-keys')->group(function () {
-        Route::post('/preview', [DigitalProductKeyController::class, 'preview']);
-        Route::post('/import', [DigitalProductKeyController::class, 'import']);
+        Route::post('/preview', [DigitalProductKeyController::class, 'preview'])->middleware('throttle:12,1');
+        Route::post('/import', [DigitalProductKeyController::class, 'import'])->middleware('throttle:6,1');
         Route::get('/products/{product}/stats', [DigitalProductKeyController::class, 'stats'])
             ->where('product', '[0-9]+');
         Route::get('/products/{product}/inventory', [DigitalProductKeyController::class, 'inventory'])
@@ -791,6 +789,8 @@ Route::group(['middleware' => ['permission:' . Permission::SUPER_ADMIN . '|' . P
             ->where('reissue', '[0-9]+');
     });
 
+    Route::prefix('xml-import')->group(function () {
+        Route::get('/fields', [XmlImportController::class, 'getAvailableFields']);
         Route::get('/stats', [XmlImportController::class, 'getStats']);
         Route::post('/preview', [XmlImportController::class, 'preview']);
         Route::post('/import', [XmlImportController::class, 'import']);
