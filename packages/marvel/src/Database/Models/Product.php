@@ -442,7 +442,7 @@ class Product extends Model
 
     public function getQuantityAttribute($value)
     {
-        if ($this->id && $this->is_digital && in_array($this->digital_product_type, ['key', 'subscription'], true)) {
+        if ($this->id && $this->usesDigitalKeyPool()) {
             return $this->productKeys()
                 ->where('status', ProductKey::STATUS_AVAILABLE)
                 ->whereNull('order_id')
@@ -450,6 +450,23 @@ class Product extends Model
         }
 
         return $value;
+    }
+
+    public function getIsExternalAttribute($value)
+    {
+        $url = $this->external_product_url;
+
+        return $value && is_string($url) && trim($url) !== '' ? $value : false;
+    }
+
+    public function getExternalProductUrlAttribute($value)
+    {
+        return $this->usesDigitalKeyPool() ? null : $value;
+    }
+
+    private function usesDigitalKeyPool(): bool
+    {
+        return $this->is_digital && in_array($this->digital_product_type, ['key', 'subscription'], true);
     }
 
     public function productSubscriptions(): HasMany

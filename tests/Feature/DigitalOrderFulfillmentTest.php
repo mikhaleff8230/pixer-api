@@ -34,15 +34,25 @@ class DigitalOrderFulfillmentTest extends TestCase
         $slug = DB::table('products')->where('id', $productId)->value('slug');
         DB::table('products')->where('id', $productId)->update([
             'language' => 'ru',
+            'is_digital' => false,
+            'is_external' => true,
+            'external_product_url' => 'https://example.test/physical-product',
             'subscription_data' => '{"url":"https://example.test/synthetic-secret"}',
         ]);
         $url = '/api/element/' . $slug . '?language=ru';
 
+        $this->getJson($url)->assertOk()->assertJsonPath('data.quantity', 50)
+            ->assertJsonPath('data.external_product_url', 'https://example.test/physical-product');
+        DB::table('products')->where('id', $productId)->update(['is_digital' => true]);
         $this->getJson($url)->assertOk()->assertJsonPath('data.quantity', 0)
+            ->assertJsonPath('data.is_external', false)
+            ->assertJsonPath('data.external_product_url', null)
             ->assertJsonStructure(['data' => ['images', 'gallery'], 'meta' => ['product_price']])
             ->assertJsonMissingPath('data.subscription_data')->assertDontSee('synthetic-secret');
         $this->seedKeys($productId, 1);
-        $this->getJson($url)->assertOk()->assertJsonPath('data.quantity', 1);
+        DB::table('products')->where('id', $productId)->update(['external_product_url' => null]);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.quantity', 1)
+            ->assertJsonPath('data.is_external', false);
 
         DB::table('products')->where('id', $productId)->update(['digital_product_type' => 'file']);
         $this->getJson($url)->assertOk()->assertJsonPath('data.quantity', 50);
@@ -54,7 +64,7 @@ class DigitalOrderFulfillmentTest extends TestCase
     public function test_paid_order_assigns_each_unit_once_and_repeated_webhook_is_idempotent(): void
     {
         [$orderId, $productId, $orderItemId] = $this->seedOrder(quantity: 2);
-        $this->seedKeys($productId, 2);
+        $this->seedKeys($productId, 3);
 
         $service = app(DigitalOrderFulfillmentService::class);
         $first = $service->fulfillPaidOrder(Order::query()->withoutGlobalScopes()->findOrFail($orderId));
@@ -65,6 +75,7 @@ class DigitalOrderFulfillmentTest extends TestCase
         $this->assertSame(DigitalOrderFulfillmentService::STATUS_FULFILLED, $second['status']);
         $this->assertSame(0, $second['assigned']);
         $this->assertSame(2, ProductKey::where('order_id', $orderId)->count());
+        $this->assertSame(1, \Marvel\Database\Models\Product::findOrFail($productId)->quantity);
         $this->assertSame(2, ProductKey::where('order_item_id', $orderItemId)->distinct('unit_index')->count('unit_index'));
         $this->assertSame(2, ProductSubscription::where('order_id', $orderId)->count());
         $this->assertSame(2, ProductSubscription::where('order_id', $orderId)->where('status', ProductSubscription::STATUS_PENDING_ACTIVATION)->count());
