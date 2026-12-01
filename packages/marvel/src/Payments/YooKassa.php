@@ -5,6 +5,7 @@ namespace Marvel\Payments;
 use Exception;
 use Illuminate\Support\Facades\DB;
 use Marvel\Database\Models\Order;
+use Marvel\Database\Models\PaymentIntent;
 use Marvel\Enums\OrderStatus;
 use Marvel\Enums\PaymentStatus;
 use Marvel\Enums\PaymentGatewayType;
@@ -197,6 +198,51 @@ class YooKassa extends Base implements PaymentInterface
         } catch (Exception $e) {
             throw new HttpException(400, $e->getMessage());
         }
+    }
+
+    public function reconcilePendingOrder(Order $order, bool $dryRun = false): bool
+    {
+        $pending = [PaymentStatus::PENDING, PaymentStatus::PROCESSING];
+        $closed = [OrderStatus::CANCELLED, OrderStatus::REFUNDED, OrderStatus::FAILED];
+        if ($order->parent_id || $order->payment_gateway !== PaymentGatewayType::YOOKASSA
+            || !in_array($order->payment_status, $pending, true) || in_array($order->order_status, $closed, true)) {
+            return false;
+        }
+
+        $intents = PaymentIntent::query()->where('order_id', $order->id)
+            ->where('payment_gateway', PaymentGatewayType::YOOKASSA)->latest('id');
+        $paymentId = $intents->first()?->payment_intent_info['payment_id'] ?? null;
+        if (!is_string($paymentId) || $paymentId === '') {
+            return false;
+        }
+
+        $payment = $this->yookassaService->checkPayment($paymentId);
+        if (!YooKassaService::matchesOrderPayment(
+            $payment, $paymentId, (string) $order->tracking_number, (string) ($order->total ?? $order->amount)
+        )) {
+            return false;
+        }
+
+        if ($dryRun) {
+            return true;
+        }
+
+        return DB::transaction(function () use ($order, $intents, $payment, $paymentId, $pending, $closed) {
+            $locked = Order::query()->withoutEagerLoads()->lockForUpdate()->find($order->id);
+            if (!$locked || $locked->parent_id || $locked->payment_gateway !== PaymentGatewayType::YOOKASSA
+                || !in_array($locked->payment_status, $pending, true) || in_array($locked->order_status, $closed, true)
+                || ($intents->first()?->payment_intent_info['payment_id'] ?? null) !== $paymentId
+                || !YooKassaService::matchesOrderPayment(
+                    $payment, $paymentId, (string) $locked->tracking_number, (string) ($locked->total ?? $locked->amount)
+                )) {
+                return false;
+            }
+
+            $locked->paid_total = $locked->total ?? $locked->amount;
+            $this->webhookSuccessResponse($locked, OrderStatus::COMPLETED, PaymentStatus::SUCCESS);
+
+            return true;
+        }, 3);
     }
 
     public function handleWebHooks($request): void

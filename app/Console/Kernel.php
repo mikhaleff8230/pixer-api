@@ -70,6 +70,7 @@ class Kernel extends ConsoleKernel
         $schedule->command('sitemap:generate')->dailyAt('03:00');
         $schedule->command('orders:cancel-expired-reservations')->everyMinute()->withoutOverlapping();
         $schedule->command('digital-subscriptions:expire')->everyFiveMinutes()->withoutOverlapping();
+        $schedule->command('digital-orders:reconcile-yookassa')->everyMinute()->withoutOverlapping();
         $settings = \App\Models\YandexDirectSetting::query()->first();
         if ($settings?->enabled) {
             $schedule->command('yandex-direct:sync-stats')->everyFiveMinutes()->withoutOverlapping(20)->onOneServer();

@@ -483,6 +483,45 @@ class DigitalOrderFulfillmentTest extends TestCase
         $this->assertSame(1, ProductSubscription::where('order_id', $orderId)->count());
     }
 
+    public function test_pending_digital_checkout_is_reconciled_when_webhook_is_missing(): void
+    {
+        Notification::fake();
+        [$orderId, $productId] = $this->seedOrder(quantity: 1);
+        $this->seedKeys($productId, 1);
+        DB::table('orders')->where('id', $orderId)->update([
+            'payment_gateway' => 'YOOKASSA',
+            'payment_status' => PaymentStatus::PENDING,
+            'order_status' => 'order-pending',
+            'created_at' => now()->subMinutes(2),
+        ]);
+        $order = Order::findOrFail($orderId);
+        $paymentId = 'synthetic-reconciliation-' . $orderId;
+        \Marvel\Database\Models\PaymentIntent::create([
+            'order_id' => $orderId,
+            'tracking_number' => $order->tracking_number,
+            'payment_gateway' => 'YOOKASSA',
+            'payment_intent_info' => ['payment_id' => $paymentId],
+        ]);
+
+        $verified = [
+            'id' => $paymentId, 'status' => 'succeeded', 'paid' => true, 'amount' => '100.00',
+            'currency' => 'RUB', 'metadata' => ['orderId' => $order->tracking_number],
+        ];
+        $provider = \Mockery::mock(\App\Services\YooKassa\YooKassaService::class);
+        $provider->shouldReceive('checkPayment')->with($paymentId)->times(3)->andReturn(
+            array_replace($verified, ['amount' => '99.99']), $verified, $verified
+        );
+        $this->app->instance(\Marvel\Payments\YooKassa::class, new \Marvel\Payments\YooKassa($provider));
+        $this->artisan('digital-orders:reconcile-yookassa')->assertSuccessful();
+        $this->assertSame(PaymentStatus::PENDING, $order->fresh()->payment_status);
+        $this->artisan('digital-orders:reconcile-yookassa --dry-run')->assertSuccessful();
+        $this->assertSame(0, ProductSubscription::where('order_id', $orderId)->count());
+        $this->artisan('digital-orders:reconcile-yookassa')->assertSuccessful();
+        $this->artisan('digital-orders:reconcile-yookassa')->assertSuccessful();
+        $this->assertSame(PaymentStatus::SUCCESS, $order->fresh()->payment_status);
+        $this->assertSame(1, ProductSubscription::where('order_id', $orderId)->count());
+    }
+
     public function test_two_paid_orders_compete_for_the_last_key(): void
     {
         $database = DB::connection()->getDatabaseName();
