@@ -83,6 +83,23 @@ class DigitalOrderFulfillmentTest extends TestCase
         $this->assertSame(DigitalOrderFulfillmentService::STATUS_FULFILLED, DB::table('orders')->where('id', $orderId)->value('digital_fulfillment_status'));
     }
 
+    public function test_pooled_subscriptions_cannot_use_the_direct_seller_transfer(): void
+    {
+        [$orderId, $productId] = $this->seedOrder(quantity: 1);
+        $buyerId = DB::table('orders')->where('id', $orderId)->value('customer_id');
+        $buyer = \Marvel\Database\Models\User::findOrFail($buyerId);
+
+        $this->getJson("/api/second-life/products/{$productId}/payment-options")
+            ->assertOk()
+            ->assertJsonPath('direct_sbp.available', false)
+            ->assertJsonPath('site_payment.available', true);
+        $this->actingAs($buyer, 'api')
+            ->postJson('/api/second-life/orders', ['product_id' => $productId])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('product');
+        $this->assertDatabaseMissing('second_life_orders', ['product_id' => $productId]);
+    }
+
     public function test_pool_exhaustion_rolls_back_assignment_and_keeps_paid_order_recoverable(): void
     {
         Notification::fake();

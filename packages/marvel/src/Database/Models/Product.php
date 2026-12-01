@@ -464,7 +464,7 @@ class Product extends Model
         return $this->usesDigitalKeyPool() ? null : $value;
     }
 
-    private function usesDigitalKeyPool(): bool
+    public function usesDigitalKeyPool(): bool
     {
         return $this->is_digital && in_array($this->digital_product_type, ['key', 'subscription'], true);
     }
