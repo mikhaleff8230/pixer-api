@@ -563,6 +563,33 @@ class DigitalOrderFulfillmentTest extends TestCase
         $this->assertSame(1, ProductSubscription::where('order_id', $orderId)->count());
     }
 
+    public function test_reconciliation_recovers_a_paid_order_after_keys_are_restocked(): void
+    {
+        Notification::fake();
+        [$orderId, $productId] = $this->seedOrder(quantity: 1);
+        DB::table('orders')->where('id', $orderId)->update(['payment_gateway' => 'YOOKASSA', 'order_status' => 'order-completed']);
+        $order = Order::findOrFail($orderId);
+        $paymentId = 'synthetic-restocking-' . $orderId;
+        \Marvel\Database\Models\PaymentIntent::create([
+            'order_id' => $orderId, 'payment_gateway' => 'YOOKASSA',
+            'tracking_number' => $order->tracking_number, 'payment_intent_info' => ['payment_id' => $paymentId],
+        ]);
+        $provider = \Mockery::mock(\App\Services\YooKassa\YooKassaService::class);
+        $provider->shouldReceive('checkPayment')->with($paymentId)->once()->andReturn([
+            'id' => $paymentId, 'status' => 'succeeded', 'paid' => true, 'amount' => '100.00',
+            'currency' => 'RUB', 'metadata' => ['orderId' => $order->tracking_number],
+        ]);
+        $this->app->instance(\Marvel\Payments\YooKassa::class, new \Marvel\Payments\YooKassa($provider));
+        app(DigitalOrderFulfillmentService::class)->fulfillPaidOrder($order);
+        $this->assertSame('pool_exhausted', $order->fresh()->digital_fulfillment_error_code);
+        $this->artisan('digital-orders:reconcile-yookassa')->assertSuccessful();
+        $this->seedKeys($productId, 1);
+        $this->artisan('digital-orders:reconcile-yookassa')->assertSuccessful();
+        $this->artisan('digital-orders:reconcile-yookassa')->assertSuccessful();
+        $this->assertSame('fulfilled', $order->fresh()->digital_fulfillment_status);
+        $this->assertSame(1, ProductSubscription::where('order_id', $orderId)->count());
+    }
+
     public function test_two_paid_orders_compete_for_the_last_key(): void
     {
         $database = DB::connection()->getDatabaseName();

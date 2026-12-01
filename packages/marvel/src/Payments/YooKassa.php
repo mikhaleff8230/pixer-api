@@ -12,6 +12,7 @@ use Marvel\Enums\PaymentGatewayType;
 use Marvel\Traits\PaymentTrait;
 use App\Services\YooKassa\YooKassaService;
 use App\Services\YooKassa\YooKassaConfig;
+use App\Services\DigitalProducts\DigitalOrderFulfillmentService;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
 class YooKassa extends Base implements PaymentInterface
@@ -242,6 +243,50 @@ class YooKassa extends Base implements PaymentInterface
             $this->webhookSuccessResponse($locked, OrderStatus::COMPLETED, PaymentStatus::SUCCESS);
 
             return true;
+        }, 3);
+    }
+
+    public function retryVerifiedFulfillment(Order $target, bool $dryRun = false): bool
+    {
+        $root = Order::query()->withoutEagerLoads()->find($target->parent_id ?: $target->id);
+        if (!$root || $root->parent_id || $root->payment_gateway !== PaymentGatewayType::YOOKASSA
+            || $root->payment_status !== PaymentStatus::SUCCESS) {
+            return false;
+        }
+        $intents = PaymentIntent::query()->where('order_id', $root->id)
+            ->where('payment_gateway', PaymentGatewayType::YOOKASSA)->latest('id');
+        $paymentId = $intents->first()?->payment_intent_info['payment_id'] ?? null;
+        if (!is_string($paymentId) || $paymentId === '') {
+            return false;
+        }
+        $payment = $this->yookassaService->checkPayment($paymentId);
+        if (!YooKassaService::matchesOrderPayment(
+            $payment, $paymentId, (string) $root->tracking_number, (string) ($root->total ?? $root->amount)
+        )) {
+            return false;
+        }
+        if ($dryRun) {
+            return true;
+        }
+
+        return DB::transaction(function () use ($root, $target, $intents, $paymentId) {
+            $lockedRoot = Order::query()->withoutEagerLoads()->lockForUpdate()->find($root->id);
+            $lockedTarget = $target->id === $root->id ? $lockedRoot
+                : Order::query()->withoutEagerLoads()->lockForUpdate()->find($target->id);
+            $closed = [OrderStatus::CANCELLED, OrderStatus::REFUNDED, OrderStatus::FAILED];
+            if (!$lockedRoot || !$lockedTarget || $lockedRoot->payment_status !== PaymentStatus::SUCCESS
+                || $lockedTarget->payment_status !== PaymentStatus::SUCCESS
+                || in_array($lockedRoot->order_status, $closed, true) || in_array($lockedTarget->order_status, $closed, true)
+                || (int) ($lockedTarget->parent_id ?: $lockedTarget->id) !== (int) $lockedRoot->id
+                || $lockedRoot->tracking_number !== $root->tracking_number
+                || (string) ($lockedRoot->total ?? $lockedRoot->amount) !== (string) ($root->total ?? $root->amount)
+                || ($intents->first()?->payment_intent_info['payment_id'] ?? null) !== $paymentId
+                || $lockedTarget->children()->exists()) {
+                return false;
+            }
+
+            return app(DigitalOrderFulfillmentService::class)->fulfillPaidOrder($lockedTarget)['status']
+                === DigitalOrderFulfillmentService::STATUS_FULFILLED;
         }, 3);
     }
 
