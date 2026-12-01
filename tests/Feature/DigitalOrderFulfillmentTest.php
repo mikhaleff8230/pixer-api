@@ -139,14 +139,21 @@ class DigitalOrderFulfillmentTest extends TestCase
         $subscription = ProductSubscription::where('order_id', $orderId)->firstOrFail();
         $source = $subscription->productKey->subscription_url;
         config()->set('digital_products.allowed_subscription_hosts', ['example.test']);
-        $this->partialMock(SubscriptionUpstream::class)->shouldReceive('resolveIpv4')->once()
+        $this->partialMock(SubscriptionUpstream::class)->shouldReceive('resolveIpv4')->twice()
             ->with('example.test')->andReturn(['93.184.215.14']);
-        Http::fake(fn () => throw new \Illuminate\Http\Client\ConnectionException($source));
+        $attempt = 0;
+        Http::fake(function () use (&$attempt, $source) {
+            $message = ++$attempt === 1 ? $source : 'cURL error 28: ' . $source;
+            throw new \Illuminate\Http\Client\ConnectionException($message);
+        });
 
         $this->getJson(route('digital-subscriptions.public', ['token' => $subscription->public_token]))
             ->assertStatus(503)
             ->assertDontSee($source)
             ->assertDontSee($subscription->public_token);
+
+        $this->getJson(route('digital-subscriptions.public', ['token' => $subscription->public_token]))
+            ->assertStatus(504)->assertDontSee($source)->assertDontSee($subscription->public_token);
     }
 
     public function test_parent_order_tree_fulfills_only_per_shop_child(): void
@@ -251,6 +258,40 @@ class DigitalOrderFulfillmentTest extends TestCase
         $subscription->update(['status' => ProductSubscription::STATUS_SUSPENDED, 'expires_at' => null]);
         $this->get(route('digital-subscriptions.public', ['token' => $subscription->public_token]))
             ->assertStatus(410);
+    }
+
+    public function test_subscription_proxy_preserves_hwid_and_does_not_expose_provider_urls(): void
+    {
+        [$orderId, $productId] = $this->seedOrder(quantity: 1);
+        $this->seedKeys($productId, 1);
+        app(DigitalOrderFulfillmentService::class)->fulfillPaidOrder(Order::findOrFail($orderId));
+        $subscription = ProductSubscription::where('order_id', $orderId)->firstOrFail();
+        $source = $subscription->productKey->subscription_url;
+        config()->set('digital_products.allowed_subscription_hosts', ['example.test']);
+        $this->partialMock(SubscriptionUpstream::class)->shouldReceive('resolveIpv4')->with('example.test')
+            ->andReturn(['1.1.1.1']);
+        $body = base64_encode('vless://synthetic');
+        Http::fake([
+            $source => Http::sequence()
+                ->push('', 404, ['X-Hwid-Active' => 'true', 'X-Hwid-Not-Supported' => 'true'])
+                ->push('', 302, ['Location' => '/confirmed-subscription'])
+                ->push('', 302, ['Location' => 'https://outside.example.test/private'])
+                ->push('', 429, ['Retry-After' => '15'])
+                ->push('<!doctype html><title>Expired</title>', 200, ['Content-Type' => 'text/html']),
+            'https://example.test/confirmed-subscription' => Http::response($body, 200),
+        ]);
+        $url = route('digital-subscriptions.public', ['token' => $subscription->public_token]);
+        $this->get($url)->assertForbidden()->assertHeader('X-Hwid-Not-Supported', 'true')
+            ->assertDontSee($source)->assertDontSee($subscription->public_token);
+        $this->get($url, ['X-HWID' => 'device-synthetic', 'User-Agent' => 'HiddifyNext/2.5.7', 'Cookie' => 'secret=discard'])
+            ->assertOk()->assertSeeText($body)->assertHeader('Referrer-Policy', 'no-referrer');
+        Http::assertSent(fn ($request) => $request->url() === 'https://example.test/confirmed-subscription'
+            && $request->hasHeader('X-HWID', 'device-synthetic')
+            && $request->hasHeader('User-Agent', 'HiddifyNext/2.5.7') && !$request->hasHeader('Cookie'));
+        $this->get($url)->assertStatus(502)->assertDontSee('outside.example.test');
+        Http::assertNotSent(fn ($request) => str_contains($request->url(), 'outside.example.test'));
+        $this->get($url)->assertStatus(429)->assertHeader('Retry-After', '15');
+        $this->get($url)->assertStatus(502)->assertDontSee('Expired');
     }
 
     public function test_digital_access_requires_paid_order_owner_and_authenticated_route(): void

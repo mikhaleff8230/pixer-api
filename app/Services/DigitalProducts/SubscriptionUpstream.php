@@ -2,12 +2,15 @@
 
 namespace App\Services\DigitalProducts;
 
+use GuzzleHttp\Psr7\Uri;
+use GuzzleHttp\Psr7\UriResolver;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 
 class SubscriptionUpstream
 {
-    public function get(string $url): ?Response
+    public function get(string $url, array $clientHeaders = []): ?Response
     {
         $parts = parse_url($url);
         $host = strtolower($parts['host'] ?? '');
@@ -31,15 +34,51 @@ class SubscriptionUpstream
             return null;
         }
 
-        return Http::connectTimeout(5)
-            ->timeout(max(1, (int) config('digital_products.upstream_timeout_seconds', 10)))
-            ->withOptions([
+        $headers = ['Accept' => '*/*', 'User-Agent' => 'SANCAN-Subscription-Proxy/1.0'];
+        foreach (['User-Agent', 'X-HWID', 'X-Device-OS', 'X-Ver-OS', 'X-Device-Model'] as $name) {
+            $value = $clientHeaders[$name] ?? null;
+            if (is_string($value) && preg_match('/^[ -~]{1,256}$/D', $value)) {
+                $headers[$name] = $value;
+            }
+        }
+
+        $deadline = microtime(true) + max(1, (int) config('digital_products.upstream_timeout_seconds', 10));
+        for ($hop = 0; $hop <= 2; $hop++) {
+            $remaining = $deadline - microtime(true);
+            if ($remaining <= 0) {
+                throw new ConnectionException('cURL error 28: subscription proxy time budget exceeded');
+            }
+            $response = Http::withOptions([
                 'allow_redirects' => false,
+                'connect_timeout' => min(5, $remaining),
+                'timeout' => $remaining,
                 'proxy' => '',
                 'curl' => [CURLOPT_RESOLVE => ["$host:$port:" . $ips[0]]],
             ])
-            ->withHeaders(['User-Agent' => 'SANCAN-Subscription-Proxy/1.0'])
-            ->get($url);
+                ->withHeaders($headers)
+                ->get($url);
+
+            if (!in_array($response->status(), [301, 302, 303, 307, 308], true)) {
+                return $response;
+            }
+
+            $location = $response->header('Location');
+            if ($hop === 2 || !$location) {
+                return $response;
+            }
+            try {
+                $next = UriResolver::resolve(new Uri($url), new Uri($location));
+            } catch (\InvalidArgumentException) {
+                return $response;
+            }
+            if ($next->getScheme() !== 'https' || $next->getHost() !== $host
+                || ($next->getPort() ?? 443) !== $port || $next->getUserInfo() !== '' || $next->getFragment() !== '') {
+                return $response;
+            }
+            $url = (string) $next;
+        }
+
+        return null;
     }
 
     public function resolveIpv4(string $host): array

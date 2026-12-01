@@ -80,39 +80,77 @@ class DigitalSubscriptionController extends CoreController
         ], true), Response::HTTP_GONE, 'Подписка недоступна.');
         abort_if($subscription->productKey?->status === ProductKey::STATUS_REVOKED, Response::HTTP_GONE, 'Доступ отозван.');
 
-        if ($request->isMethod('HEAD') || in_array('text/html', $request->getAcceptableContentTypes(), true)) {
-            return response('', 204)
-                ->header('Cache-Control', 'private, no-store, max-age=0')
-                ->header('X-Robots-Tag', 'noindex, nofollow, noarchive');
+        if ($request->isMethod('HEAD') || (!$request->hasHeader('X-HWID')
+            && in_array('text/html', $request->getAcceptableContentTypes(), true))) {
+            return $this->subscriptionResponse('', 204);
         }
 
         $upstreamUrl = $subscription->productKey?->subscription_url;
         abort_unless(is_string($upstreamUrl), 503, 'Источник подписки недоступен.');
 
         try {
-            $upstream = app(SubscriptionUpstream::class)->get($upstreamUrl);
+            $clientHeaders = [];
+            foreach (['User-Agent', 'X-HWID', 'X-Device-OS', 'X-Ver-OS', 'X-Device-Model'] as $name) {
+                $clientHeaders[$name] = $request->header($name);
+            }
+            $upstream = app(SubscriptionUpstream::class)->get($upstreamUrl, $clientHeaders);
         } catch (ConnectionException $exception) {
-            Log::warning('Digital subscription upstream connection failed', ['subscription_id' => $subscription->id]);
-            abort(503, 'Источник подписки временно недоступен.');
+            $timeout = str_contains($exception->getMessage(), 'cURL error 28');
+            Log::warning('Digital subscription upstream connection failed', [
+                'subscription_id' => $subscription->id, 'timeout' => $timeout,
+            ]);
+            return $this->subscriptionResponse('Источник подписки временно недоступен.', $timeout ? 504 : 503);
         }
 
-        abort_unless($upstream?->successful(), 503, 'Источник подписки недоступен.');
-        $body = $upstream->body();
-        abort_if(strlen($body) > (int) config('digital_products.max_response_bytes', 2097152), 502, 'Ответ источника слишком большой.');
+        $deviceHeaders = [];
+        foreach (['X-Hwid-Active', 'X-Hwid-Not-Supported', 'X-Hwid-Blocked', 'X-Hwid-Limit', 'X-Hwid-Max-Devices-Reached'] as $name) {
+            if (strtolower($upstream?->header($name) ?? '') === 'true') {
+                $deviceHeaders[$name] = 'true';
+            }
+        }
+        if (!$upstream?->successful()) {
+            $status = $upstream?->status();
+            if (in_array($status, [403, 404], true) && $deviceHeaders !== []) {
+                return $this->subscriptionResponse('Источник ограничивает доступ по идентификатору устройства.', 403)
+                    ->withHeaders($deviceHeaders);
+            }
+            if ($status === 429) {
+                $response = $this->subscriptionResponse('Источник ограничил частоту обновлений.', 429);
+                $retryAfter = $upstream->header('Retry-After');
+                return preg_match('/^\d{1,5}$/D', $retryAfter)
+                    ? $response->header('Retry-After', $retryAfter) : $response;
+            }
+            return $this->subscriptionResponse('Источник подписки недоступен.', $status === 404 ? 404 : 502);
+        }
 
-        $response = response($body, 200)
-            ->header('Content-Type', 'text/plain; charset=utf-8')
-            ->header('X-Content-Type-Options', 'nosniff')
-            ->header('Cache-Control', 'private, no-store, max-age=0')
-            ->header('X-Robots-Tag', 'noindex, nofollow, noarchive')
+        $body = $upstream->body();
+        $type = strtolower(trim(explode(';', $upstream->header('Content-Type'), 2)[0]));
+        if (trim($body) === '' || $type === 'text/html' || preg_match('/^\s*<(?:!doctype|html)\b/i', $body)
+            || strlen($body) > (int) config('digital_products.max_response_bytes', 2097152)) {
+            return $this->subscriptionResponse('Источник вернул некорректную конфигурацию.', 502);
+        }
+        $type = in_array($type, ['application/json', 'application/yaml', 'text/yaml'], true) ? $type : 'text/plain';
+        $response = $this->subscriptionResponse($body, 200)
+            ->header('Content-Type', $type . '; charset=utf-8')
             ->header('Profile-Update-Interval', '12')
-            ->header('Profile-Title', rawurlencode($subscription->product?->name ?: 'SANCAN'));
+            ->header('Profile-Title', 'base64:' . base64_encode($subscription->product?->name ?: 'SANCAN'))
+            ->withHeaders($deviceHeaders);
 
         if ($upstream->header('Subscription-Userinfo')) {
             $response->header('Subscription-Userinfo', $upstream->header('Subscription-Userinfo'));
         }
 
         return $response;
+    }
+
+    private function subscriptionResponse(string $body, int $status)
+    {
+        return response($body, $status)
+            ->header('Content-Type', 'text/plain; charset=utf-8')
+            ->header('X-Content-Type-Options', 'nosniff')
+            ->header('Cache-Control', 'private, no-store, max-age=0')
+            ->header('Referrer-Policy', 'no-referrer')
+            ->header('X-Robots-Tag', 'noindex, nofollow, noarchive');
     }
 
     private function currentStatus(ProductSubscription $subscription): string
