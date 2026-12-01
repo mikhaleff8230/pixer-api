@@ -460,7 +460,7 @@ class DigitalOrderFulfillmentTest extends TestCase
         $this->assertSame(1, ProductKey::where('product_id', $digitalId)->where('status', ProductKey::STATUS_AVAILABLE)->count());
     }
 
-    public function test_subscription_listing_excludes_another_buyers_token(): void
+    public function test_subscription_listing_returns_original_https_url_only_for_the_paid_buyer(): void
     {
         Notification::fake();
         [$orderId, $productId] = $this->seedOrder(quantity: 1);
@@ -474,10 +474,27 @@ class DigitalOrderFulfillmentTest extends TestCase
 
         $controller = app(\Marvel\Http\Controllers\DigitalSubscriptionController::class);
         $request = \Illuminate\Http\Request::create('/my-subscriptions');
+        config()->set('digital_products.allowed_subscription_hosts', ['example.test:8443']);
+        $source = 'https://example.test:8443/custom-path/synthetic-sub-id';
+        $subscription->productKey->update(['subscription_url' => $source]);
         $request->setUserResolver(fn () => $owner);
-        $this->assertStringContainsString($subscription->public_token, $controller->index($request)->getContent());
+        $response = $controller->index($request);
+        $this->assertSame($source, $response->getData(true)['data'][0]['public_url']);
+        $this->assertStringNotContainsString($subscription->public_token, $response->getContent());
+        $this->assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
         $request->setUserResolver(fn () => $other);
         $this->assertSame([], $controller->index($request)->getData(true)['data']);
+
+        $request->setUserResolver(fn () => $owner);
+        DB::table('orders')->where('id', $orderId)->update(['payment_status' => PaymentStatus::PENDING]);
+        $this->assertNull($controller->index($request)->getData(true)['data'][0]['public_url']);
+        DB::table('orders')->where('id', $orderId)->update(['payment_status' => PaymentStatus::SUCCESS]);
+        $subscription->productKey->update(['buyer_user_id' => null]);
+        $this->assertNull($controller->index($request)->getData(true)['data'][0]['public_url']);
+        $subscription->productKey->update(['buyer_user_id' => $owner->id, 'subscription_url' => 'http://example.test:8443/unsafe']);
+        $this->assertNull($controller->index($request)->getData(true)['data'][0]['public_url']);
+        $this->assertSame(1, ProductSubscription::where('order_id', $orderId)->count());
+        $this->assertSame(1, ProductKey::where('order_id', $orderId)->count());
     }
 
     public function test_yookassa_webhook_only_issues_after_verified_success_and_replay_is_safe(): void

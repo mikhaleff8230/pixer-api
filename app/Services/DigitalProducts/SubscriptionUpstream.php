@@ -12,17 +12,11 @@ class SubscriptionUpstream
 {
     public function get(string $url, array $clientHeaders = []): ?Response
     {
-        $parts = parse_url($url);
-        $host = strtolower($parts['host'] ?? '');
-        $port = $parts['port'] ?? 443;
-        $allowed = array_map('strtolower', config('digital_products.allowed_subscription_hosts', []));
-        if (strtolower($parts['scheme'] ?? '') !== 'https'
-            || isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment'])
-            || !preg_match('/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/D', $host)
-            || preg_match('/\.(?:local|localhost|internal|home|lan)$/D', $host)
-            || (!in_array("$host:$port", $allowed, true) && ($port !== 443 || !in_array($host, $allowed, true)))) {
+        $origin = $this->trustedOrigin($url);
+        if ($origin === null) {
             return null;
         }
+        [$host, $port] = $origin;
 
         $ips = $this->resolveIpv4($host);
         foreach ($ips as $address) {
@@ -79,6 +73,28 @@ class SubscriptionUpstream
         }
 
         return null;
+    }
+
+    public function allowsDirectUrl(string $url): bool
+    {
+        return filter_var($url, FILTER_VALIDATE_URL) !== false && $this->trustedOrigin($url) !== null;
+    }
+
+    private function trustedOrigin(string $url): ?array
+    {
+        $parts = parse_url($url);
+        $host = strtolower($parts['host'] ?? '');
+        $port = $parts['port'] ?? 443;
+        $allowed = array_map('strtolower', config('digital_products.allowed_subscription_hosts', []));
+        if (strtolower($parts['scheme'] ?? '') !== 'https'
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment'])
+            || !preg_match('/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/D', $host)
+            || preg_match('/\.(?:local|localhost|internal|home|lan)$/D', $host)
+            || (!in_array("$host:$port", $allowed, true) && ($port !== 443 || !in_array($host, $allowed, true)))) {
+            return null;
+        }
+
+        return [$host, $port];
     }
 
     public function resolveIpv4(string $host): array

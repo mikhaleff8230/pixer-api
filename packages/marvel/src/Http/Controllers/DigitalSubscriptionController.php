@@ -10,6 +10,8 @@ use Illuminate\Support\Facades\Log;
 use Marvel\Database\Models\ProductKey;
 use Marvel\Database\Models\Product;
 use Marvel\Database\Models\ProductSubscription;
+use Marvel\Enums\OrderStatus;
+use Marvel\Enums\PaymentStatus;
 use Symfony\Component\HttpFoundation\Response;
 
 class DigitalSubscriptionController extends CoreController
@@ -23,26 +25,29 @@ class DigitalSubscriptionController extends CoreController
 
     public function index(Request $request)
     {
+        $buyerId = (int) $request->user()->id;
         $subscriptions = ProductSubscription::query()
-            ->where('user_id', $request->user()->id)
+            ->where('user_id', $buyerId)
             ->with([
                 'product:id,name,slug,image,subscription_data,duration_days,subscription_days',
-                'order:id,tracking_number,created_at',
-                'productKey:id,product_id,client_uid,status,assigned_at,activated_at,expires_at',
+                'order' => fn ($query) => $query->withoutEagerLoads()
+                    ->select(['id', 'customer_id', 'tracking_number', 'created_at', 'payment_status', 'order_status']),
+                'productKey:id,product_id,buyer_user_id,order_id,status,subscription_url,assigned_at',
             ])
             ->orderByDesc('id')
             ->paginate(min(100, max(1, (int) $request->integer('limit', 20))));
 
-        $subscriptions->getCollection()->transform(function (ProductSubscription $subscription) {
+        $subscriptions->getCollection()->transform(function (ProductSubscription $subscription) use ($buyerId) {
+            $status = $this->currentStatus($subscription);
             return [
                 'id' => $subscription->id,
-                'status' => $this->currentStatus($subscription),
+                'status' => $status,
                 'purchased_at' => $subscription->productKey?->assigned_at?->toIso8601String()
                     ?? $subscription->order?->created_at?->toIso8601String(),
                 'starts_at' => $subscription->starts_at?->toIso8601String(),
                 'activated_at' => $subscription->activated_at?->toIso8601String(),
                 'expires_at' => $subscription->expires_at?->toIso8601String(),
-                'public_url' => $this->publicUrl($subscription),
+                'public_url' => $this->dashboardUrl($subscription, $buyerId, $status),
                 'order' => $subscription->order ? [
                     'id' => $subscription->order->id,
                     'tracking_number' => $subscription->order->tracking_number,
@@ -59,7 +64,32 @@ class DigitalSubscriptionController extends CoreController
             ];
         });
 
-        return response()->json($subscriptions)->header('Cache-Control', 'private, no-store');
+        return response()->json($subscriptions)->header('Cache-Control', 'private, no-store')
+            ->header('Referrer-Policy', 'no-referrer');
+    }
+
+    private function dashboardUrl(ProductSubscription $subscription, int $buyerId, string $status): ?string
+    {
+        $key = $subscription->productKey;
+        if (!in_array($status, [ProductSubscription::STATUS_ACTIVE, ProductSubscription::STATUS_PENDING_ACTIVATION], true)
+            || $key?->status !== ProductKey::STATUS_ASSIGNED || (int) $key->buyer_user_id !== $buyerId
+            || (int) $key->product_id !== (int) $subscription->product_id) {
+            return null;
+        }
+        if (!$subscription->order_id && $subscription->claim_type === DigitalFreeTrialService::CLAIM_TYPE) {
+            return $this->publicUrl($subscription);
+        }
+
+        $order = $subscription->order;
+        if (!$order || (int) $key->order_id !== (int) $order->id
+            || (int) $order->customer_id !== $buyerId || $order->payment_status !== PaymentStatus::SUCCESS
+            || in_array($order->order_status, [OrderStatus::CANCELLED, OrderStatus::REFUNDED, OrderStatus::FAILED], true)) {
+            return null;
+        }
+
+        $url = $key->subscription_url;
+
+        return is_string($url) && app(SubscriptionUpstream::class)->allowsDirectUrl($url) ? $url : null;
     }
 
     public function showPublic(Request $request, string $token)
